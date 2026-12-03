@@ -949,10 +949,89 @@ function mapperIceStandIn() {
   if (!actor) return null;
   return { id: actor.id, name: actor.name, actor };
 }
+function uuidDocument(uuid) {
+  if (!uuid || typeof fromUuidSync !== "function") return null;
+  try { return fromUuidSync(uuid) || null; } catch (err) { return null; }
+}
+function actorFromUuid(uuid) {
+  const doc = uuidDocument(uuid);
+  if (!doc) return null;
+  if (doc.documentName === "Actor" || doc.actor == null && doc.type && doc.items) return doc;
+  return doc.actor || null;
+}
+function tokenDocFromUuid(uuid) {
+  const doc = uuidDocument(uuid);
+  if (!doc) return null;
+  if (doc.documentName === "Token") return doc;
+  return null;
+}
+function seatByKey(seatKey) {
+  if (!seatKey) return null;
+  const data = loadPositions()?.[seatKey];
+  if (!data) return null;
+  const parts = String(seatKey).split("::");
+  if (parts[1] === "actor") return { key: seatKey, userId: data.userId || game.user?.id, actorId: parts[2], data };
+  return { key: seatKey, userId: parts[1], actorId: data.actorId || null, data };
+}
+function runnerActorFromSeat(seat) {
+  if (!seat) return null;
+  const data = seat.data || {};
+  const stored = data.actorId ? game.actors.get(data.actorId) : null;
+  if (stored) return stored;
+  const fromStoredUuid = actorFromUuid(data.actorUuid);
+  if (fromStoredUuid) return fromStoredUuid;
+  const fromToken = actorFromUuid(data.tokenUuid || data.entityId);
+  if (fromToken) return fromToken;
+  const bySeat = seat.actorId ? game.actors.get(seat.actorId) : null;
+  if (bySeat) return bySeat;
+  return actorFromUuid(seat.actorId);
+}
+function runnerSeatForMapperTarget(target) {
+  if (!target || target.kind !== "runner") return null;
+  const key = String(target.key || "");
+  const seatKey = key.startsWith("runner:") ? key.slice("runner:".length) : key;
+  return seatByKey(seatKey);
+}
+function tokenArtSrc(tokenDoc) {
+  if (!tokenDoc) return "";
+  return tokenDoc.texture?.src || tokenDoc.img || "";
+}
+function runnerTokenArt(seat, actor) {
+  const data = seat?.data || {};
+  const storedToken = tokenDocFromUuid(data.tokenUuid || data.entityId);
+  const storedArt = tokenArtSrc(storedToken);
+  if (storedArt) return storedArt;
+  const sceneToken = tokenForActor(actor);
+  const sceneArt = tokenArtSrc(sceneToken?.document);
+  if (sceneArt) return sceneArt;
+  return actor?.img || "";
+}
+function runnerPortraitSrc(seat, actor) {
+  return netAvatarPath(actor) || runnerTokenArt(seat, actor) || "";
+}
+function mapperRunnerStandIn() {
+  const app = findMapperApp();
+  const target = app?._mapperTarget;
+  if (!target || target.kind !== "runner") return null;
+  const seat = runnerSeatForMapperTarget(target);
+  const actor = runnerActorFromSeat(seat)
+    || (target.actorId ? game.actors.get(target.actorId) : null)
+    || actorFromUuid(target.actorId);
+  if (!actor || isIceDamageActor(actor)) return null;
+  const data = seat?.data || {};
+  const tokenDoc = tokenDocFromUuid(data.tokenUuid || data.entityId);
+  const sceneToken = tokenForActor(actor);
+  return {
+    id: sceneToken?.id || tokenDoc?.id || actor.id,
+    name: actor.name,
+    actor: sceneToken?.actor || tokenDoc?.actor || actor
+  };
+}
 function mergeCardTargets(targets) {
   const list = (targets || []).filter(t => t?.actor);
-  const extra = mapperIceStandIn();
-  if (extra?.actor && !list.some(t => t.id === extra.id || t.actor?.id === extra.actor?.id)) list.push(extra);
+  for (const extra of [mapperIceStandIn(), mapperRunnerStandIn()]) {
+    if (extra?.actor && !list.some(t => t.id === extra.id || t.actor?.id === extra.actor?.id)) list.push(extra);
+  }
   return list.sort((a, b) => String(a.name || "").localeCompare(String(b.name || "")));
 }
 function damageCardEntityData(actor, item) {
@@ -2238,19 +2317,23 @@ class NetarchApp extends Application {
     pushUser(game.user);
     for (const u of game.users.contents.filter(u => u.active)) pushUser(u);
     for (const seat of listRunners(netarch.id).filter(s => s.key.includes("::actor::"))) {
-      const actor = seat.data?.tokenUuid ? (fromUuidSync(seat.data.tokenUuid)?.actor || game.actors.get(seat.actorId)) : game.actors.get(seat.actorId);
+      const actor = runnerActorFromSeat(seat);
       if (!actor || seen.has(seat.key)) continue;
       seen.add(seat.key);
       const node = netarch.nodes.find(n => n.id === seat.data.currentNodeId);
-      const path = netAvatarPath(actor);
+      const path = runnerPortraitSrc(seat, actor);
       const img = path
         ? `<img src="${netAvatarSrc(path)}" alt="" style="width:28px;height:28px;object-fit:cover;border-radius:50%;border:1px solid #42d3ea;">`
         : `<span style="display:inline-block;width:28px;height:28px;border-radius:50%;background:#42d3ea;color:#000;text-align:center;line-height:28px;font-weight:700;">${(actor.name || "?")[0].toUpperCase()}</span>`;
+      const avatarButtons = isGM()
+        ? `<button class="na-btn na-avatar-upload" data-actor="${actor.id}">Upload NET avatar</button><button class="na-btn na-avatar-clear" data-actor="${actor.id}">Clear</button>`
+        : "";
       rows.push(`<div style="display:flex;gap:6px;align-items:center;margin-bottom:6px;font-size:11px;">
         ${img}
         <div>
           <div style="color:#fff;">${actor.name}</div>
           <div style="color:#555;">${node ? (node.name || node.type) : "added"}</div>
+          ${avatarButtons}
           ${isGM() ? `<button class="na-btn red na-remove-runner" data-seat="${seat.key}">Remove Runner</button>` : ""}
         </div>
       </div>`);
@@ -2750,8 +2833,9 @@ class NetarchApp extends Application {
     ctx.fillText(cur <= 0 ? "DEREZZED" : String(cur), ix + size / 2, iy + size - 8);
   }
   _drawRunnerToken(ctx, user, x, y, actorId, seatKey) {
-    const actor = game.actors.get(actorId) || actorForAvatar(user);
-    const avatar = netAvatarPath(actor) || actor?.img || "";
+    const seat = seatByKey(seatKey);
+    const actor = runnerActorFromSeat(seat) || game.actors.get(actorId) || actorForAvatar(user);
+    const avatar = runnerPortraitSrc(seat, actor);
     const img = avatar ? this._avatarImg(avatar) : null;
     const size = this._tokenSize();
     const ix = x - size / 2;
@@ -2775,10 +2859,6 @@ class NetarchApp extends Application {
     ctx.strokeStyle = selected ? "#7dff8a" : (user?.isGM ? "#ffd36a" : "#42d3ea");
     ctx.lineWidth = selected ? 3 : 2;
     ctx.strokeRect(ix, iy, size, size);
-    if (!(img && img.complete && img.naturalWidth)) {
-      ctx.fillStyle = user?.isGM ? "#ffd36a" : "#42d3ea";
-      ctx.fillRect(ix + 2, iy + 2, size - 4, size - 4);
-    }
     ctx.fillStyle = "#fff";
     ctx.font = `bold ${Math.round(11 * (this._zoom || 1))}px Trebuchet MS`;
     ctx.textAlign = "center";
