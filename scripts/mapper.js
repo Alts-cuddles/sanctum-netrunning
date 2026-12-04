@@ -986,6 +986,39 @@ function runnerActorFromSeat(seat) {
   if (bySeat) return bySeat;
   return actorFromUuid(seat.actorId);
 }
+function isAddedRunnerSeat(seat) {
+  return String(seat?.key || "").includes("::actor::");
+}
+function runnerActorForHit(hit) {
+  if (!hit) return null;
+  const seat = seatByKey(hit.seatKey);
+  const actor = runnerActorFromSeat(seat);
+  if (actor) return actor;
+  // Added runners are stored under the GM user; never fall back to the GM's character
+  if (isAddedRunnerSeat(seat) || String(hit.seatKey || "").includes("::actor::")) return null;
+  return (hit.actorId ? game.actors.get(hit.actorId) : null) || actorForAvatar(hit.user);
+}
+function runnerSceneToken(seat, actor) {
+  const data = seat?.data || {};
+  const storedUuid = data.tokenUuid || data.entityId;
+  if (storedUuid && String(storedUuid).includes("Token.")) {
+    // A stored token only counts when it is on the scene being viewed
+    const doc = tokenDocFromUuid(storedUuid);
+    if (!doc) return null;
+    if (doc.parent?.id && canvas.scene?.id && doc.parent.id !== canvas.scene.id) return null;
+    return canvas.tokens?.get(doc.id) || null;
+  }
+  return tokenForActor(actor);
+}
+function releaseFoundryTargets() {
+  const current = Array.from(game.user?.targets || []);
+  if (!current.length) return;
+  try {
+    if (typeof canvas.tokens?.setTargets === "function") { canvas.tokens.setTargets([]); return; }
+    if (typeof game.user?.updateTokenTargets === "function") { game.user.updateTokenTargets([]); return; }
+    for (const t of current) t.setTarget?.(false, { releaseOthers: false, groupSelection: true });
+  } catch (err) { console.warn("Netarch release targets", err); }
+}
 function runnerSeatForMapperTarget(target) {
   if (!target || target.kind !== "runner") return null;
   const key = String(target.key || "");
@@ -2368,7 +2401,7 @@ class NetarchApp extends Application {
     const actor = this._combatActor();
     const sheet = readNetSheet(actor);
     const gm = isGM();
-    const node = netarch.nodes.find(n => n.id === this._selectedNode) || netarch.nodes.find(n => n.id === getVisibility(netarch.id, game.user.id).currentNodeId);
+    const node = this._combatFloorNode(netarch);
     if (!sheet && !gm) {
       return `<div style="color:#7aa;font-size:12px;">Assign a character to this user (or select their token) to use Combat.</div>`;
     }
@@ -2864,7 +2897,7 @@ class NetarchApp extends Application {
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
     ctx.fillText(actor?.name || "Runner", x, iy + size + 3);
-    const sceneToken = tokenForActor(actor);
+    const sceneToken = runnerSceneToken(seat, actor);
     const targeted = this._mapperTarget?.key === ("runner:" + (seatKey || user.id)) || (sceneToken && game.user?.targets?.has(sceneToken));
     if (targeted) {
       ctx.strokeStyle = "#ff3b3b";
@@ -3106,8 +3139,8 @@ class NetarchApp extends Application {
     this._ensuring = null;
     if (!hit) return;
     if (hit.kind === "runner") {
-      const actor = game.actors.get(hit.actorId) || actorForAvatar(hit.user);
-      const token = tokenForActor(actor);
+      const actor = runnerActorForHit(hit);
+      const token = runnerSceneToken(seatByKey(hit.seatKey), actor);
       this._hoverToken = token ? aimFoundryHover(token) : null;
       return;
     }
@@ -3164,8 +3197,12 @@ class NetarchApp extends Application {
     this._setMapperTarget(hit);
     let token = this._hoverToken;
     if (!token && hit.kind === "ice") token = this._sceneTokenForIce(hit.node, hit.index);
-    if (!token && hit.kind === "runner") token = tokenForActor(game.actors.get(hit.actorId)) || canvas.tokens?.placeables?.find(t => t.actor?.id === hit.actorId);
-    if (!token) return;
+    if (!token && hit.kind === "runner") token = runnerSceneToken(seatByKey(hit.seatKey), runnerActorForHit(hit));
+    if (!token) {
+      // Plain T replaces the target: drop stale Foundry targets so the card only shows the mapper mark
+      if (!shift && this._mapperTarget?.key === hit.key) releaseFoundryTargets();
+      return;
+    }
     const view = canvasView();
     this._hoverToken = aimFoundryHover(token);
     foundryTargetHovered(shift);
@@ -3203,7 +3240,7 @@ class NetarchApp extends Application {
     if (this._deleteMode && node) { this._deleteMode = false; await this._deleteNode(node.id); this._reRender(); return; }
     const iceHit = this._hitFloorIce(pos.x, pos.y);
     if (iceHit) {
-      this._tokenDrag = { kind: "ice", nodeId: iceHit.node.id, index: iceHit.index, ice: iceHit.ice, x: pos.x, y: pos.y };
+      this._tokenDrag = { kind: "ice", nodeId: iceHit.node.id, index: iceHit.index, ice: iceHit.ice, x: pos.x, y: pos.y, startX: pos.x, startY: pos.y };
       this._canvas.style.cursor = "grabbing";
       this._scheduleDraw();
       return;
@@ -3226,6 +3263,9 @@ class NetarchApp extends Application {
         this._selectedNode = node.id;
         this._dragging = { nodeId: node.id, startX: pos.x, startY: pos.y, origX: node.x, origY: node.y };
         this._reRender();
+      } else if (isGM()) {
+        this._selectedNode = node.id;
+        this._refreshLive();
       } else await this._onPlayerClickNode(node);
     } else {
       this._isPanning = true;
@@ -3264,7 +3304,11 @@ class NetarchApp extends Application {
       this._tokenDrag = null;
       const pos = this._canvasPos(e);
       const node = this._getNodeAt(pos.x, pos.y);
-      if (drag.kind === "ice") await this._dropIceToken(drag, node);
+      if (drag.kind === "ice") {
+        const moved = Math.hypot(pos.x - drag.startX, pos.y - drag.startY);
+        if (moved < 6 && isGM()) { this._selectedNode = drag.nodeId; this._refreshLive(); return; }
+        await this._dropIceToken(drag, node);
+      }
       else if (drag.kind === "companion") await this._dropCompanionToken(drag, node);
       else {
         const moved = Math.hypot((pos.x - (drag.startX || pos.x)), (pos.y - (drag.startY || pos.y)));
@@ -3813,9 +3857,13 @@ class NetarchApp extends Application {
     else if (!official) ui.notifications.warn(`${item.name} ATK must roll from the cyberdeck sheet.`);
     this._refreshLive();
   }
+  _combatFloorNode(netarch) {
+    if (!netarch) return null;
+    return netarch.nodes.find(n => n.id === this._selectedNode) || netarch.nodes.find(n => n.id === getVisibility(netarch.id, game.user.id).currentNodeId) || null;
+  }
   async _iceStat(idx, stat) {
     const netarch = loadNetarchs()[this._netarchId];
-    const node = netarch?.nodes.find(n => n.id === this._selectedNode);
+    const node = this._combatFloorNode(netarch);
     const ice = node?.blackIce?.[Number(idx)];
     if (!ice) { ui.notifications.warn("Select a floor that has ICE."); return; }
     await rollIceProgramStat(ice, stat);
@@ -3823,7 +3871,7 @@ class NetarchApp extends Application {
   }
   async _iceDamage(idx) {
     const netarch = loadNetarchs()[this._netarchId];
-    const node = netarch?.nodes.find(n => n.id === this._selectedNode);
+    const node = this._combatFloorNode(netarch);
     const ice = node?.blackIce?.[Number(idx)];
     if (!ice) { ui.notifications.warn("Select a floor that has ICE."); return; }
     await rollIceProgramDamage(ice);
